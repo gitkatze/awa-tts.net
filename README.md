@@ -2,7 +2,18 @@
 
 [awa-tts](https://github.com/sizumita/awa-tts) の日本語音声合成エンジンを、.NET 10 向けに C# へ移植したものです。標準ライブラリだけでオフライン推論でき、出力は 24 kHz、モノラルです。
 
-## CLI
+## CLI のダウンロードと起動
+
+[最新版のモデル同梱 CLI ZIP をダウンロード](https://github.com/gitkatze/awa-tts.net/releases/latest/download/awa-tts-net.zip)
+
+[.NET 10 ランタイム](https://dotnet.microsoft.com/ja-jp/download/dotnet/10.0) をインストールし、ZIP を展開したフォルダで次を実行します。
+
+```powershell
+dotnet awa-tts.dll --help
+dotnet awa-tts.dll --g2p models/awa-g2p-5kb.ag2u models/awa-voice-2kb.k2fn "今日もいい天気ですね。" out.wav
+```
+
+## ソースから実行
 
 ```powershell
 dotnet build -c Release

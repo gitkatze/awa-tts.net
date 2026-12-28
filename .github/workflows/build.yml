@@ -116,7 +116,7 @@ jobs:
         run: |
           $tag = $env:GITHUB_REF_NAME
           $source = Join-Path $env:RUNNER_TEMP 'awa-tts-net'
-          $assetName = "awa-tts-net-$tag.zip"
+          $assetName = 'awa-tts-net.zip'
           $archive = Join-Path $env:RUNNER_TEMP $assetName
           [IO.Compression.ZipFile]::CreateFromDirectory($source, $archive)
 
