@@ -3,6 +3,7 @@ name: Build
 on:
   push:
     branches: [main]
+    tags: ['v*.*.*']
   pull_request:
   workflow_dispatch:
 
@@ -33,11 +34,21 @@ jobs:
           SDK_VERSION: ${{ steps.dotnet.outputs.dotnet-version }}
         run: dotnet new globaljson --sdk-version $env:SDK_VERSION
 
+      - name: Set the version from the Git tag
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') {
+            throw "Expected a version tag such as v1.2.3 or v1.2.3-preview.1: $tag"
+          }
+          "Version=$($tag.Substring(1))" >> $env:GITHUB_ENV
+
       - name: Restore
         run: dotnet restore AwaTts.slnx
 
       - name: Build
-        run: dotnet build AwaTts.slnx --configuration Release --no-restore -p:UseAppHost=false
+        run: dotnet build AwaTts.slnx --configuration Release --no-restore -p:UseAppHost=false -p:DebugType=None
 
       - name: Generate and check WAV files
         shell: pwsh
@@ -70,8 +81,11 @@ jobs:
         shell: pwsh
         run: |
           $output = Join-Path $env:RUNNER_TEMP 'awa-tts-net'
-          dotnet publish src/AwaTts.Cli --configuration Release --no-build --no-restore -p:UseAppHost=false --output $output
+          dotnet publish src/AwaTts.Cli --configuration Release --no-build --no-restore -p:UseAppHost=false -p:DebugType=None -p:CopyOutputSymbolsToPublishDirectory=false --output $output
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Get-ChildItem -LiteralPath $output -Recurse -File -Filter '*.pdb') {
+            throw 'The CLI package contains debug symbols.'
+          }
           Copy-Item -Path models,LICENSE,NOTICE -Destination $output -Recurse
 
       - uses: actions/upload-artifact@v7
@@ -80,3 +94,42 @@ jobs:
           name: awa-tts-net
           path: ${{ runner.temp }}/awa-tts-net
           if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: awa-tts-net
+          path: ${{ runner.temp }}/awa-tts-net
+
+      - name: Create the ZIP and attach it to the GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $source = Join-Path $env:RUNNER_TEMP 'awa-tts-net'
+          $assetName = "awa-tts-net-$tag.zip"
+          $archive = Join-Path $env:RUNNER_TEMP $assetName
+          [IO.Compression.ZipFile]::CreateFromDirectory($source, $archive)
+
+          $existing = gh release view $tag --json assets 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            if (($existing | ConvertFrom-Json).assets.name -contains $assetName) {
+              Write-Output "The release already has $assetName."
+              return
+            }
+            gh release upload $tag $archive
+          } else {
+            $flags = @()
+            if ($tag.Contains('-')) { $flags += '--prerelease' }
+            gh release create $tag $archive --verify-tag --title $tag --generate-notes @flags
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

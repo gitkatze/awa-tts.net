@@ -43,7 +43,9 @@ tts.WriteWave("今日もいい天気ですね。", wav);
 
 [GitHub Actions](.github/workflows/build.yml) は、`main` への push とプルリクエストで Windows・Linux・macOS（Intel）の Release ビルドと WAV 生成を確認します。成功した実行の Artifacts から `awa-tts-net` をダウンロードできます。展開先で `dotnet awa-tts.dll --help` を実行すると使い方を表示します。
 
-本家にはリリース番号や Git タグがないため、.NET のバージョンは移植元のコミットを含む `0.0.0-upstream.cb7086c` としています。
+`v1.2.3` や `v1.2.3-preview.1` 形式のタグを push すると、タグのバージョンでビルドし、全環境の確認後にモデル同梱の CLI ZIP を [GitHub Releases](https://github.com/gitkatze/awa-tts.net/releases) に添付します。ZIP からは PDB を除外しています。プレリリース識別子を含むタグは GitHub でもプレリリースになります。
+
+本家にはリリース番号や Git タグがないため、タグなしの .NET ビルドには移植元のコミットを含む `0.0.0-upstream.cb7086c` を使います。
 
 ## 同梱モデル
 

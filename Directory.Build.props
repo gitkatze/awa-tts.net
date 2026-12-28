@@ -1,6 +1,6 @@
 <Project>
   <PropertyGroup>
     <!-- Upstream awa-tts has no release tags. Identify the port by its source revision. -->
-    <Version>0.0.0-upstream.cb7086c</Version>
+    <Version Condition="'$(Version)' == ''">0.0.0-upstream.cb7086c</Version>
   </PropertyGroup>
 </Project>
