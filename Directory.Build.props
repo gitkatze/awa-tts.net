@@ -3,4 +3,7 @@
     <!-- Upstream awa-tts has no release tags. Identify the port by its source revision. -->
     <Version Condition="'$(Version)' == ''">0.0.0-upstream.cb7086c</Version>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <DebugType>none</DebugType>
+  </PropertyGroup>
 </Project>

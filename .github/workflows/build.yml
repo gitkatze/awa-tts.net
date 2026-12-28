@@ -48,7 +48,7 @@ jobs:
         run: dotnet restore AwaTts.slnx
 
       - name: Build
-        run: dotnet build AwaTts.slnx --configuration Release --no-restore -p:UseAppHost=false -p:DebugType=None
+        run: dotnet build AwaTts.slnx --configuration Release --no-restore -p:UseAppHost=false
 
       - name: Generate and check WAV files
         shell: pwsh
@@ -81,7 +81,7 @@ jobs:
         shell: pwsh
         run: |
           $output = Join-Path $env:RUNNER_TEMP 'awa-tts-net'
-          dotnet publish src/AwaTts.Cli --configuration Release --no-build --no-restore -p:UseAppHost=false -p:DebugType=None -p:CopyOutputSymbolsToPublishDirectory=false --output $output
+          dotnet publish src/AwaTts.Cli --configuration Release --no-build --no-restore -p:UseAppHost=false -p:CopyOutputSymbolsToPublishDirectory=false --output $output
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (Get-ChildItem -LiteralPath $output -Recurse -File -Filter '*.pdb') {
             throw 'The CLI package contains debug symbols.'
