@@ -1,0 +1,10 @@
+**/bin/
+**/obj/
+
+# Visual Studio local settings and caches
+.vs/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+*.rsuser

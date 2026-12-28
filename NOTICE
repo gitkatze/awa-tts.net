@@ -1,0 +1,10 @@
+awa-tts.net
+
+Based on awa-tts by sizumita.
+Upstream project: https://github.com/sizumita/awa-tts
+Upstream revision: cb7086c5cc52079a0382aaed4d91ced353202828
+Copyright 2026 awa-tts contributors
+
+The acoustic synthesis and standalone AG2U reading conversion engines
+were ported from C++ to C# for .NET. The bundled model files are from
+the upstream revision listed above.

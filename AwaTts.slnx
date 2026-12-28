@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="src/AwaTts/AwaTts.csproj" />
+  <Project Path="src/AwaTts.Cli/AwaTts.Cli.csproj" />
+</Solution>
