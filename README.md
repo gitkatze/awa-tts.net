@@ -41,7 +41,7 @@ tts.WriteWave("今日もいい天気ですね。", wav);
 
 ## 自動ビルド
 
-[GitHub Actions](.github/workflows/build.yml) は、`main` への push とプルリクエストで Windows・Linux・macOS の Release ビルドと WAV 生成を確認します。成功した実行の Artifacts から `awa-tts-net` をダウンロードできます。展開先で `dotnet awa-tts.dll --help` を実行すると使い方を表示します。
+[GitHub Actions](.github/workflows/build.yml) は、`main` への push とプルリクエストで Windows・Linux・macOS（Intel）の Release ビルドと WAV 生成を確認します。成功した実行の Artifacts から `awa-tts-net` をダウンロードできます。展開先で `dotnet awa-tts.dll --help` を実行すると使い方を表示します。
 
 本家にはリリース番号や Git タグがないため、.NET のバージョンは移植元のコミットを含む `0.0.0-upstream.cb7086c` としています。
 
