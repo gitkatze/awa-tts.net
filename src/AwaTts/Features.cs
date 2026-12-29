@@ -181,51 +181,50 @@ internal static partial class Engine
         }
     }
 
-    static void BuildSpectralPrior(int ch, int cn, ref float[] prior_h, ref float[] prior_n)
+    static double[] BuildDctPseudoInverse(int K, int M)
     {
-        static void solve_pinv(int K, int M, ReadOnlySpan<double> B, Span<double> Bpinv)
+        var B = new double[K * M];
+        for (int m = 0; m < M; m++)
         {
-            double[,] A = new double[32, 64];
-            for (int i = 0; i < K; i++)
-            {
-                for (int j = 0; j < K; j++)
-                {
-                    double s = 0; for (int m = 0; m < M; m++) s += B[i * M + m] * B[j * M + m];
-                    A[i, j] = s;
-                    A[i, K + j] = (i == j) ? 1.0 : 0.0;
-                }
-            }
-            for (int i = 0; i < K; i++)
-            {
-                double piv = A[i, i];
-                for (int j = 0; j < 2 * K; j++) A[i, j] /= piv;
-                for (int r = 0; r < K; r++) if (r != i)
-                {
-                    double f = A[r, i];
-                    for (int j = 0; j < 2 * K; j++) A[r, j] -= f * A[i, j];
-                }
-            }
-            for (int i = 0; i < K; i++)
-                for (int m = 0; m < M; m++)
-                {
-                    double s = 0; for (int j = 0; j < K; j++) s += A[i, K + j] * B[j * M + m];
-                    Bpinv[i * M + m] = s;
-                }
+            double angle = ((double)m / (M - 1)) * PI;
+            for (int k = 0; k < K; k++)
+                B[k * M + m] = Numeric.Cos(k * angle);
         }
 
-        double[] Bh = new double[32 * 64]; double[] Bh_pinv = new double[32 * 64]; double[] Bn = new double[16 * 32]; double[] Bn_pinv = new double[16 * 32];
-        for (int m = 0; m < 64; m++)
+        var Bpinv = new double[K * M];
+        double[,] A = new double[32, 64];
+        for (int i = 0; i < K; i++)
         {
-            double th = ((double)m / 63.0) * PI;
-            for (int k = 0; k < ch; k++) Bh[k * 64 + m] = Numeric.Cos((double)k * th);
+            for (int j = 0; j < K; j++)
+            {
+                double s = 0; for (int m = 0; m < M; m++) s += B[i * M + m] * B[j * M + m];
+                A[i, j] = s;
+                A[i, K + j] = (i == j) ? 1.0 : 0.0;
+            }
         }
-        for (int m = 0; m < 32; m++)
+        for (int i = 0; i < K; i++)
         {
-            double th = ((double)m / 31.0) * PI;
-            for (int k = 0; k < cn; k++) Bn[k * 32 + m] = Numeric.Cos((double)k * th);
+            double piv = A[i, i];
+            for (int j = 0; j < 2 * K; j++) A[i, j] /= piv;
+            for (int r = 0; r < K; r++) if (r != i)
+            {
+                double f = A[r, i];
+                for (int j = 0; j < 2 * K; j++) A[r, j] -= f * A[i, j];
+            }
         }
-        solve_pinv(ch, 64, Bh, Bh_pinv);
-        solve_pinv(cn, 32, Bn, Bn_pinv);
+        for (int i = 0; i < K; i++)
+            for (int m = 0; m < M; m++)
+            {
+                double s = 0; for (int j = 0; j < K; j++) s += A[i, K + j] * B[j * M + m];
+                Bpinv[i * M + m] = s;
+            }
+        return Bpinv;
+    }
+
+    static void BuildSpectralPrior(int ch, int cn, ref float[] prior_h, ref float[] prior_n)
+    {
+        double[] Bh_pinv = BuildDctPseudoInverse(ch, 64);
+        double[] Bn_pinv = BuildDctPseudoInverse(cn, 32);
 
         double[,] sh = new double[VOCAB, 64]; double[,] sn = new double[VOCAB, 32];
         BuildRawSpectralPrior(sh, sn);

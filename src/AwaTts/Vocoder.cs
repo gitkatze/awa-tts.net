@@ -4,10 +4,28 @@ namespace AwaTts;
 
 internal static partial class Engine
 {
+    private const float TwoPi = 6.28318530717958647692f;
+
+    static float FastLog(float x)
+    {
+        if (x <= 1e-30f) return -69.07755f;
+        uint bits = BitConverter.SingleToUInt32Bits(x);
+        int exponent = (int)((bits >> 23) & 0xFF) - 127;
+        float mantissa = BitConverter.UInt32BitsToSingle((bits & 0x007FFFFF) | 0x3F800000);
+        if (mantissa > 1.41421356f)
+        {
+            mantissa *= 0.5f;
+            exponent++;
+        }
+        float t = (mantissa - 1) / (mantissa + 1);
+        float t2 = t * t;
+        float series = t * (2 + t2 * (0.66666667f + t2 * (0.4f + t2 * 0.28571429f)));
+        return exponent * 0.69314718f + series;
+    }
+
     static float FastExp(float x)
     {
-        if (x < -80.0f) return 0.0f;
-        if (x > 80.0f) return 1e35f;
+        x = Math.Clamp(x, -80.0f, 80.0f);
         float kd = Numeric.Floor(x * 1.44269504f + 0.5f);
         int k = (int)kd;
         float r = x - kd * 0.69314718f;
@@ -25,16 +43,17 @@ internal static partial class Engine
         float r2 = r * r;
         float sv = r * (1.0f + r2 * (-0.16666667f + r2 * (0.00833333f - r2 * 0.0001984127f)));
         float cv = 1.0f + r2 * (-0.5f + r2 * (0.04166667f - r2 * 0.0013888889f));
-        if (q == 0) { s_out = sv; c_out = cv; }
-        else if (q == 1) { s_out = cv; c_out = -sv; }
-        else if (q == 2) { s_out = -sv; c_out = -cv; }
-        else { s_out = -cv; c_out = sv; }
+        float a = (q & 1) != 0 ? cv : sv;
+        float b = (q & 1) != 0 ? sv : cv;
+        s_out = (q & 2) != 0 ? -a : a;
+        c_out = ((q + 1) & 2) != 0 ? -b : b;
     }
 
     // ---------------- Tier 3 (HQ): Fast Precomputed Real-FFT (N/2-pt Complex) & 24kHz Vocoder ----------------
     private sealed class RealFFTPlan
     {
         private int N, M;
+        private float inverseHalfSize;
         readonly ushort[] bitrev = new ushort[256];
         readonly float[] tw_r = new float[256]; float[] tw_i = new float[256];
         readonly float[] rtw_r = new float[256]; float[] rtw_i = new float[256];
@@ -42,6 +61,7 @@ internal static partial class Engine
         public void init(int n)
         {
             N = n; M = n / 2;
+            inverseHalfSize = 1.0f / M;
             int bits = 0; for (int t = M; t > 1; t >>= 1) bits++;
             for (int i = 0; i < M; i++)
             {
@@ -51,16 +71,12 @@ internal static partial class Engine
             }
             for (int k = 0; k < M; k++)
             {
-                double ang = -2.0 * PI * k / (double)M;
-                tw_r[k] = (float)Numeric.Cos(ang);
-                tw_i[k] = (float)Numeric.Sin(ang);
-                double rang = -2.0 * PI * k / (double)N;
-                rtw_r[k] = (float)Numeric.Cos(rang);
-                rtw_i[k] = (float)Numeric.Sin(rang);
+                FastSinCos(-TwoPi * k * inverseHalfSize, out tw_i[k], out tw_r[k]);
+                FastSinCos(-TwoPi * k * (0.5f * inverseHalfSize), out rtw_i[k], out rtw_r[k]);
             }
         }
 
-        private void ComplexFft(Span<float> re, Span<float> im, bool inv)
+        private void ComplexFftForward(Span<float> re, Span<float> im)
         {
             for (int i = 0; i < M; i++)
             {
@@ -71,7 +87,19 @@ internal static partial class Engine
                     float ti = im[i]; im[i] = im[j]; im[j] = ti;
                 }
             }
-            for (int len = 2; len <= M; len <<= 1)
+            // The first two radix-2 stages only need the twiddles 1 and -i.
+            for (int i = 0; i < M; i += 4)
+            {
+                float sumReal01 = re[i] + re[i + 1], sumImag01 = im[i] + im[i + 1];
+                float diffReal01 = re[i] - re[i + 1], diffImag01 = im[i] - im[i + 1];
+                float sumReal23 = re[i + 2] + re[i + 3], sumImag23 = im[i + 2] + im[i + 3];
+                float diffReal23 = re[i + 2] - re[i + 3], diffImag23 = im[i + 2] - im[i + 3];
+                re[i] = sumReal01 + sumReal23; im[i] = sumImag01 + sumImag23;
+                re[i + 2] = sumReal01 - sumReal23; im[i + 2] = sumImag01 - sumImag23;
+                re[i + 1] = diffReal01 + diffImag23; im[i + 1] = diffImag01 - diffReal23;
+                re[i + 3] = diffReal01 - diffImag23; im[i + 3] = diffImag01 + diffReal23;
+            }
+            for (int len = 8; len <= M; len <<= 1)
             {
                 int half = len >> 1;
                 int step = M / len;
@@ -80,7 +108,7 @@ internal static partial class Engine
                     int tw = 0;
                     for (int j = 0; j < half; j++, tw += step)
                     {
-                        float wr = tw_r[tw], wi = inv ? -tw_i[tw] : tw_i[tw];
+                        float wr = tw_r[tw], wi = tw_i[tw];
                         int u = i + j, v = u + half;
                         float tr = re[v] * wr - im[v] * wi;
                         float ti = re[v] * wi + im[v] * wr;
@@ -89,18 +117,13 @@ internal static partial class Engine
                     }
                 }
             }
-            if (inv)
-            {
-                float s = 1.0f / (float)M;
-                for (int i = 0; i < M; i++) { re[i] *= s; im[i] *= s; }
-            }
         }
 
         public void Forward(ReadOnlySpan<float> input, Span<float> out_r, Span<float> out_i)
         {
             Span<float> zr = stackalloc float[256]; Span<float> zi = stackalloc float[256];
             for (int k = 0; k < M; k++) { zr[k] = input[2 * k]; zi[k] = input[2 * k + 1]; }
-            ComplexFft(zr, zi, false);
+            ComplexFftForward(zr, zi);
             out_r[0] = zr[0] + zi[0]; out_i[0] = 0.0f;
             out_r[M] = zr[0] - zi[0]; out_i[M] = 0.0f;
             for (int k = 1; k < M; k++)
@@ -118,7 +141,7 @@ internal static partial class Engine
         {
             Span<float> zr = stackalloc float[256]; Span<float> zi = stackalloc float[256];
             zr[0] = 0.5f * (in_r[0] + in_r[M]);
-            zi[0] = 0.5f * (in_r[0] - in_r[M]);
+            zi[0] = -0.5f * (in_r[0] - in_r[M]);
             for (int k = 1; k < M; k++)
             {
                 int mk = M - k;
@@ -126,26 +149,62 @@ internal static partial class Engine
                 float dr = 0.5f * (in_r[k] - in_r[mk]), di = 0.5f * (in_i[k] + in_i[mk]);
                 float wr = rtw_r[k], wi = -rtw_i[k];
                 float or_ = dr * wr - di * wi, oi = dr * wi + di * wr;
-                zr[k] = er - oi; zi[k] = ei + or_;
+                zr[k] = er - oi; zi[k] = -(ei + or_);
             }
-            ComplexFft(zr, zi, true);
-            for (int k = 0; k < M; k++) { output[2 * k] = zr[k]; output[2 * k + 1] = zi[k]; }
+            ComplexFftForward(zr, zi);
+            for (int k = 0; k < M; k++)
+            {
+                output[2 * k] = zr[k] * inverseHalfSize;
+                output[2 * k + 1] = -zi[k] * inverseHalfSize;
+            }
         }
 
         // Compute minimum-phase Hilbert phase ci[0..M] from clamped logmag[0..M] (linear operator!)
         public void GetMinimumPhase(ReadOnlySpan<float> logmag, Span<float> lm_clamped, Span<float> ci_out)
         {
-            Span<float> zero = stackalloc float[257]; Span<float> cep = stackalloc float[512]; Span<float> cr = stackalloc float[257];
+            Span<float> zr = stackalloc float[M];
+            Span<float> zi = stackalloc float[M];
+            Span<float> cepstrum = stackalloc float[N];
             for (int k = 0; k <= M; k++)
+                lm_clamped[k] = Math.Clamp(logmag[k], -14, 6);
+
+            // The input is purely real. Only the causal half of the inverse is needed.
+            zr[0] = 0.5f * (lm_clamped[0] + lm_clamped[M]);
+            zi[0] = -0.5f * (lm_clamped[0] - lm_clamped[M]);
+            for (int k = 1; k < M; k++)
             {
-                float v = logmag[k];
-                lm_clamped[k] = v < -14.0f ? -14.0f : (v > 6.0f ? 6.0f : v);
-                zero[k] = 0.0f;
+                float even = 0.5f * (lm_clamped[k] + lm_clamped[M - k]);
+                float odd = 0.5f * (lm_clamped[k] - lm_clamped[M - k]);
+                zr[k] = even + odd * rtw_i[k];
+                zi[k] = -(odd * rtw_r[k]);
             }
-            Inverse(lm_clamped, zero, cep);
-            for (int k = 1; k < M; k++) cep[k] *= 2.0f;
-            for (int k = M + 1; k < N; k++) cep[k] = 0.0f;
-            Forward(cep, cr, ci_out);
+            ComplexFftForward(zr, zi);
+            float doubledScale = 2 * inverseHalfSize;
+            cepstrum[0] = zr[0] * inverseHalfSize;
+            cepstrum[1] = -zi[0] * doubledScale;
+            for (int k = 1; k < M / 2; k++)
+            {
+                cepstrum[2 * k] = zr[k] * doubledScale;
+                cepstrum[2 * k + 1] = -zi[k] * doubledScale;
+            }
+            cepstrum[M] = zr[M / 2] * inverseHalfSize;
+            cepstrum[(M + 1)..].Clear();
+
+            for (int k = 0; k < M; k++)
+            {
+                zr[k] = cepstrum[2 * k];
+                zi[k] = cepstrum[2 * k + 1];
+            }
+            ComplexFftForward(zr, zi);
+            ci_out[0] = ci_out[M] = 0;
+            for (int k = 1; k < M; k++)
+            {
+                int mirror = M - k;
+                float evenImaginary = 0.5f * (zi[k] - zi[mirror]);
+                float oddReal = 0.5f * (zi[k] + zi[mirror]);
+                float oddImaginary = 0.5f * (zr[mirror] - zr[k]);
+                ci_out[k] = evenImaginary + (oddReal * rtw_i[k] + oddImaginary * rtw_r[k]);
+            }
         }
 
         public void GetMinimumPhaseResponse(ReadOnlySpan<float> logmag, Span<float> hr, Span<float> hi)
@@ -163,220 +222,221 @@ internal static partial class Engine
     }
 
     static void RenderHighQuality(ReadOnlySpan<float> logf0, ReadOnlySpan<float> spec_h, ReadOnlySpan<float> spec_n, int T,
-                           ReadOnlySpan<float> phase, int n_phase, int end0, int end1, ref float[] pcm)
+        ReadOnlySpan<float> phase, int n_phase, int end0, int end1, ref float[] pcm)
     {
-        var plan_h = HarmonicPlan;
-        var plan_n = NoisePlan;
-        var win_h = HarmonicWindow;
-        var win_n = NoiseWindow;
+        int count = T * HOP;
+        const int harmonicHalf = N_FFT_H / 2;
+        const int noiseHalf = N_FFT_N / 2;
+        const int harmonicHop = N_FFT_H / 4;
+        const int noiseHop = N_FFT_N / 4;
+        int harmonicWindows = count / harmonicHop + 3;
+        int noiseWindows = count / noiseHop + 3;
+        var input = new float[harmonicWindows * harmonicHop + N_FFT_H + harmonicHalf];
+        var output = new float[count + 2 * N_FFT_H];
+        var pitch = new float[T];
+        for (int t = 0; t < T; t++)
+            pitch[t] = PitchHz(logf0[t]);
 
-        int n_samp = T * HOP;
-        float[] f0_log, pulse, output, acc, wsum, pad;
-        f0_log = new float[T]; pulse = new float[n_samp]; output = new float[n_samp];
+        // Store the band-limited pulse directly in the input for the overlap-add windows.
+        Span<float> pulse = input.AsSpan(harmonicHalf, count);
+        float cycle = 0;
         for (int t = 0; t < T; t++)
         {
-            double hz = 200.0 * Numeric.Exp((double)logf0[t]);
-            if (hz < 50.0) hz = 50.0; else if (hz > 1100.0) hz = 1100.0;
-            f0_log[t] = (float)Numeric.Log(hz);
-        }
-        // Exact band-limited glottal pulse with recurrence f *= f_ratio + fast inline sincosf!
-        double ph = 0.0;
-        for (int t = 0; t < T; t++)
-        {
-            double a = (double)f0_log[t], b = (double)f0_log[t + 1 < T ? t + 1 : T - 1];
-            double f = Numeric.Exp(a);
-            double fr = Numeric.Exp((b - a) / (double)HOP);
+            float frequency = pitch[t];
+            float ratio = FastExp(FastLog(pitch[Math.Min(t + 1, T - 1)] / frequency) * (1.0f / HOP));
             for (int j = 0; j < HOP; j++)
             {
-                ph += f / (double)SR;
-                ph -= Numeric.Floor(ph);
-                float th = (float)(2.0 * PI * ph);
-                float h = (float)(0.47 * SR / f); if (h < 1.0f) h = 1.0f;
-                float nh = (float)Numeric.Floor((double)h);
-                float s0, c0, s1, c1, s2, c2;
-                FastSinCos(th * 0.5f, out s0, out c0);
-                float d = 2.0f * s0;
-                FastSinCos((nh + 0.5f) * th, out s1, out c1);
-                FastSinCos((nh + 1.0f) * th, out s2, out c2);
-                float s = (Numeric.Abs(d) < 1e-6f) ? nh : (s1 / d - 0.5f);
-                pulse[t * HOP + j] = (s + (h - nh) * c2) * Numeric.Sqrt(2.0f / h);
-                f *= fr;
+                cycle += frequency * (1.0f / SR);
+                if (cycle >= 1) cycle -= 1;
+                float angle = TwoPi * cycle;
+                float harmonics = MathF.Max(1, (0.47f * SR) / frequency);
+                float wholeHarmonics = MathF.Floor(harmonics);
+                FastSinCos(angle * 0.5f, out float sinHalf, out float cosHalf);
+                FastSinCos((wholeHarmonics + 0.5f) * angle, out float sinLast, out float cosLast);
+                float cosNext = cosLast * cosHalf - sinLast * sinHalf;
+                float denominator = 2 * sinHalf;
+                float sum = MathF.Abs(denominator) < 1e-6f ? wholeHarmonics : sinLast / denominator - 0.5f;
+                pulse[t * HOP + j] = (sum + (harmonics - wholeHarmonics) * cosNext) * MathF.Sqrt(2 / harmonics);
+                frequency *= ratio;
             }
         }
 
-        // Precompute constant anti-causal glottal phase spectrum ONCE
-        float[] extra_ph = new float[N_BINS_H];
-        extra_ph.AsSpan().Clear();
+        Span<float> extraPhase = stackalloc float[N_BINS_H];
+        extraPhase.Clear();
         for (int i = 0; i < n_phase; i++)
         {
-            double val = (double)phase[i] / (1.0 + (double)(i + 1) / 4.0);
-            double step = 2.0 * PI * (double)(i + 1) / (double)N_FFT_H;
-            for (int k = 1; k < N_BINS_H - 1; k++) extra_ph[k] += (float)(2.0 * val * Numeric.Sin(step * k));
+            float value = 2 * phase[i] / (1 + (i + 1) * 0.25f);
+            float step = TwoPi * (i + 1) * (1.0f / N_FFT_H);
+            for (int k = 1; k < N_BINS_H - 1; k++)
+            {
+                FastSinCos(step * k, out float sin, out _);
+                extraPhase[k] += value * sin;
+            }
         }
 
-        // 1. Harmonic OLA (N=512, hop=128): Hilbert-transform linearity cuts minphase FFTs by 50%!
+        Span<float> logCurrent = stackalloc float[N_BINS_H];
+        Span<float> phaseCurrent = stackalloc float[N_BINS_H];
+        Span<float> logNext = stackalloc float[N_BINS_H];
+        Span<float> phaseNext = stackalloc float[N_BINS_H];
+        Span<float> realFilter = stackalloc float[N_BINS_H];
+        Span<float> imaginaryFilter = stackalloc float[N_BINS_H];
+        int currentFrame = -1;
+        int nextFrame = -1;
+        for (int j = 0; j < harmonicWindows; j++)
         {
-            int nhf = n_samp / 128 + 3;
-            int h = N_FFT_H / 2;
-            pad = new float[nhf * 128 + N_FFT_H + h]; pad.AsSpan().Clear();
-            pulse.AsSpan(0, n_samp).CopyTo(pad.AsSpan(h));
-            acc = new float[n_samp + 2 * N_FFT_H]; acc.AsSpan().Clear();
-            wsum = new float[n_samp + 2 * N_FFT_H]; wsum.AsSpan().Clear();
-
-            // Cache clamped logmag & Hilbert phase for current & next frame (computed ONCE per frame t!)
-            float[] lm_cur = new float[N_BINS_H]; float[] ph_cur = new float[N_BINS_H]; float[] lm_nxt = new float[N_BINS_H]; float[] ph_nxt = new float[N_BINS_H];
-            int cur_t = -1, nxt_t = -1;
-            float[] xw = new float[N_FFT_H]; float[] xr = new float[N_BINS_H]; float[] xi = new float[N_BINS_H]; float[] hr = new float[N_BINS_H]; float[] hi = new float[N_BINS_H]; float[] yr = new float[N_BINS_H]; float[] yi = new float[N_BINS_H]; float[] yw = new float[N_FFT_H];
-
-            for (int j = 0; j < nhf; j++)
+            int window = Math.Min(j, 2 * T - 1);
+            int p = window / 2;
+            int q = Math.Min((window + 1) / 2, T - 1);
+            if (p != currentFrame)
             {
-                int s = j < 2 * T - 1 ? j : 2 * T - 1;
-                int p = s >> 1, q = ((s + 1) >> 1) < T - 1 ? ((s + 1) >> 1) : T - 1;
-                if (p != cur_t)
+                if (p == nextFrame)
                 {
-                    if (p == nxt_t)
-                    {
-                        lm_nxt.AsSpan().CopyTo(lm_cur);
-                        ph_nxt.AsSpan().CopyTo(ph_cur);
-                    }
-                    else
-                    {
-                        plan_h.GetMinimumPhase(spec_h.Slice(p * N_BINS_H), lm_cur, ph_cur);
-                    }
-                    cur_t = p;
-                }
-                if (q == p)
-                {
-                    for (int k = 0; k < N_BINS_H; k++)
-                    {
-                        float g = FastExp(lm_cur[k]);
-                        float sv, cv; FastSinCos(ph_cur[k] + extra_ph[k], out sv, out cv);
-                        hr[k] = g * cv; hi[k] = (k == 0 || k == h) ? 0.0f : (g * sv);
-                    }
+                    logNext.CopyTo(logCurrent);
+                    phaseNext.CopyTo(phaseCurrent);
                 }
                 else
                 {
-                    if (q != nxt_t)
-                    {
-                        plan_h.GetMinimumPhase(spec_h.Slice(q * N_BINS_H), lm_nxt, ph_nxt);
-                        nxt_t = q;
-                    }
-                    for (int k = 0; k < N_BINS_H; k++)
-                    {
-                        float g = FastExp(0.5f * (lm_cur[k] + lm_nxt[k]));
-                        float sv, cv; FastSinCos(0.5f * (ph_cur[k] + ph_nxt[k]) + extra_ph[k], out sv, out cv);
-                        hr[k] = g * cv; hi[k] = (k == 0 || k == h) ? 0.0f : (g * sv);
-                    }
+                    HarmonicPlan.GetMinimumPhase(spec_h[(p * N_BINS_H)..], logCurrent, phaseCurrent);
                 }
-
-                int at = j * 128;
-                ReadOnlySpan<float> px = pad.AsSpan(at);
-                for (int i = 0; i < N_FFT_H; i++) xw[i] = px[i] * win_h[i];
-                plan_h.Forward(xw, xr, xi);
-                for (int k = 0; k < N_BINS_H; k++)
-                {
-                    yr[k] = xr[k] * hr[k] - xi[k] * hi[k];
-                    yi[k] = xr[k] * hi[k] + xi[k] * hr[k];
-                }
-                yi[0] = yi[h] = 0.0f;
-                plan_h.Inverse(yr, yi, yw);
-                Span<float> pa = acc.AsSpan(at); Span<float> pw = wsum.AsSpan(at);
-                for (int i = 0; i < N_FFT_H; i++) { float w = win_h[i]; pa[i] += yw[i] * w; pw[i] += w * w; }
+                currentFrame = p;
             }
-            for (int i = 0; i < n_samp; i++) output[i] = acc[h + i] / (wsum[h + i] > 1e-12f ? wsum[h + i] : 1e-12f);
+            if (q != p && q != nextFrame)
+            {
+                HarmonicPlan.GetMinimumPhase(spec_h[(q * N_BINS_H)..], logNext, phaseNext);
+                nextFrame = q;
+            }
+            for (int k = 0; k < N_BINS_H; k++)
+            {
+                float magnitude = q == p ? logCurrent[k] : 0.5f * (logCurrent[k] + logNext[k]);
+                float angle = q == p ? phaseCurrent[k] : 0.5f * (phaseCurrent[k] + phaseNext[k]);
+                float gain = FastExp(magnitude);
+                FastSinCos(angle + extraPhase[k], out float sin, out float cos);
+                realFilter[k] = gain * cos;
+                imaginaryFilter[k] = gain * sin;
+            }
+
+            int offset = j * harmonicHop;
+            FilterWindow(HarmonicPlan, HarmonicWindow, HarmonicOutputWindow, input.AsSpan(offset),
+                realFilter, imaginaryFilter, output.AsSpan(offset));
         }
 
-        // 2. Noise OLA (N=256, hop=64): cache minphase response ONCE per frame t (4x fewer noise filter FFTs!)
+        // Sum four signed SplitMix64 lanes to generate the upstream noise sequence.
+        input.AsSpan(0, noiseHalf).Clear();
+        input.AsSpan(noiseHalf + count).Clear();
+        Span<float> noise = input.AsSpan(noiseHalf, count);
+        ulong state = 0;
+        for (int i = 0; i < noise.Length; i++)
         {
-            float[] nsrc; nsrc = new float[n_samp];
-            ulong st = 0;
-            double next_u()
-            {
-                st += 0x9E3779B97F4A7C15UL;
-                ulong z = st;
-                z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9UL;
-                z = (z ^ (z >> 27)) * 0x94D049BB133111EBUL;
-                return (double)((z ^ (z >> 31)) >> 11) / (double)(1UL << 53);
-            }
-            for (int i = 0; i < n_samp; i += 2)
-            {
-                double u1 = next_u(), u2 = next_u();
-                float r = (float)Numeric.Sqrt(-2.0 * Numeric.Log(1.0 - u1 > 1e-16 ? 1.0 - u1 : 1e-16));
-                float sv, cv; FastSinCos((float)(2.0 * PI * u2), out sv, out cv);
-                nsrc[i] = r * cv;
-                if (i + 1 < n_samp) nsrc[i + 1] = r * sv;
-            }
-            int nnf = n_samp / 64 + 3;
-            int h = N_FFT_N / 2;
-            pad = new float[nnf * 64 + N_FFT_N + h]; pad.AsSpan().Clear();
-            nsrc.AsSpan(0, n_samp).CopyTo(pad.AsSpan(h));
-            acc = new float[n_samp + 2 * N_FFT_N]; acc.AsSpan().Clear();
-            wsum = new float[n_samp + 2 * N_FFT_N]; wsum.AsSpan().Clear();
-
-            float[] xw = new float[N_FFT_N]; float[] xr = new float[N_BINS_N]; float[] xi = new float[N_BINS_N]; float[] hr = new float[N_BINS_N]; float[] hi = new float[N_BINS_N]; float[] yr = new float[N_BINS_N]; float[] yi = new float[N_BINS_N]; float[] yw = new float[N_FFT_N];
-            int prev_pn = -1;
-            for (int j = 0; j < nnf; j++)
-            {
-                int pn = (j < 4 * T - 1 ? j : 4 * T - 1) >> 2;
-                if (pn != prev_pn)
-                {
-                    plan_n.GetMinimumPhaseResponse(spec_n.Slice(pn * N_BINS_N), hr, hi);
-                    prev_pn = pn;
-                }
-                int at = j * 64;
-                ReadOnlySpan<float> px = pad.AsSpan(at);
-                for (int i = 0; i < N_FFT_N; i++) xw[i] = px[i] * win_n[i];
-                plan_n.Forward(xw, xr, xi);
-                for (int k = 0; k < N_BINS_N; k++)
-                {
-                    yr[k] = xr[k] * hr[k] - xi[k] * hi[k];
-                    yi[k] = xr[k] * hi[k] + xi[k] * hr[k];
-                }
-                yi[0] = yi[h] = 0.0f;
-                plan_n.Inverse(yr, yi, yw);
-                Span<float> pa = acc.AsSpan(at); Span<float> pw = wsum.AsSpan(at);
-                for (int i = 0; i < N_FFT_N; i++) { float w = win_n[i]; pa[i] += yw[i] * w; pw[i] += w * w; }
-            }
-            for (int i = 0; i < n_samp; i++) output[i] += acc[h + i] / (wsum[h + i] > 1e-12f ? wsum[h + i] : 1e-12f);
+            state += 0x9E3779B97F4A7C15UL;
+            ulong bits = (state ^ (state >> 30)) * 0xBF58476D1CE4E5B9UL;
+            bits = (bits ^ (bits >> 27)) * 0x94D049BB133111EBUL;
+            bits ^= bits >> 31;
+            int total = (short)bits + (short)(bits >> 16) + (short)(bits >> 32) + (short)(bits >> 48);
+            noise[i] = total * 2.642902e-5f;
         }
 
-        ApplyFadesAndLevel(output, end0, end1, ref pcm);
+        int previousNoiseFrame = -1;
+        for (int j = 0; j < noiseWindows; j++)
+        {
+            int frame = Math.Min(j / 4, T - 1);
+            if (frame != previousNoiseFrame)
+            {
+                NoisePlan.GetMinimumPhaseResponse(spec_n[(frame * N_BINS_N)..], realFilter, imaginaryFilter);
+                previousNoiseFrame = frame;
+            }
+            int offset = j * noiseHop;
+            FilterWindow(NoisePlan, NoiseWindow, NoiseOutputWindow, input.AsSpan(offset),
+                realFilter, imaginaryFilter, output.AsSpan(offset + harmonicHalf - noiseHalf));
+        }
+
+        Span<float> samples = output.AsSpan(harmonicHalf, count);
+        ApplyFadesAndLevel(samples, end0, end1);
+        pcm = samples.ToArray();
     }
-    // ---------------- Zero-FFT Post-Processing (shared by Tier 1 APU & Tier 2 MCU) ----------------
-    static void ApplyFadesAndLevel(float[] output, int end0, int end1, ref float[] pcm)
+
+    private static void FilterWindow(RealFFTPlan plan, ReadOnlySpan<float> window, ReadOnlySpan<float> scaledWindow,
+        ReadOnlySpan<float> input, ReadOnlySpan<float> realFilter, ReadOnlySpan<float> imaginaryFilter, Span<float> output)
     {
-        int n_samp = output.Length;
-        double a = end0 * HOP / 4.0; if (a < 1.0) a = 1.0;
-        double b = end1 * HOP / 4.0; if (b < 1.0) b = 1.0;
-        for (int i = 0; i < n_samp; i++)
+        int size = window.Length;
+        int half = size / 2;
+        Span<float> samples = stackalloc float[size];
+        Span<float> real = stackalloc float[half + 1];
+        Span<float> imaginary = stackalloc float[half + 1];
+        for (int i = 0; i < size; i++) samples[i] = input[i] * window[i];
+        plan.Forward(samples, real, imaginary);
+        for (int k = 0; k <= half; k++)
         {
-            double t1 = ((double)i - a) / a; if (t1 < 0) t1 = 0; else if (t1 > 1) t1 = 1;
-            double t2 = ((double)n_samp - b - (double)i) / b; if (t2 < 0) t2 = 0; else if (t2 > 1) t2 = 1;
-            output[i] *= (float)((0.5 - 0.5 * Numeric.Cos(PI * t1)) * (0.5 - 0.5 * Numeric.Cos(PI * t2)));
+            float re = real[k], im = imaginary[k];
+            real[k] = re * realFilter[k] - im * imaginaryFilter[k];
+            imaginary[k] = re * imaginaryFilter[k] + im * realFilter[k];
         }
-        int nc = n_samp / 480;
-        double top = -1e9;
-        double[] dbs; dbs = new double[nc];
-        for (int c = 0; c < nc; c++)
+        imaginary[0] = imaginary[half] = 0;
+        plan.Inverse(real, imaginary, samples);
+        for (int i = 0; i < size; i++) output[i] += samples[i] * scaledWindow[i];
+    }
+
+    private static float PitchHz(float logPitch) => Math.Clamp(200.0f * FastExp(logPitch), 50, 1100);
+
+    private static void ApplyFadesAndLevel(Span<float> samples, int startFrames, int endFrames)
+    {
+        float fadeIn = MathF.Max(1, startFrames * HOP * 0.25f);
+        float fadeOut = MathF.Max(1, endFrames * HOP * 0.25f);
+        float inverseFadeIn = 1 / fadeIn;
+        float inverseFadeOut = 1 / fadeOut;
+        int fadeInEnd = Math.Min(samples.Length, (int)(2 * fadeIn) + 1);
+        for (int i = 0; i < fadeInEnd; i++)
+            samples[i] *= FadeGain((i - fadeIn) * inverseFadeIn);
+        int fadeOutStart = Math.Max(0, samples.Length - (int)(2 * fadeOut) - 1);
+        for (int i = fadeOutStart; i < samples.Length; i++)
+            samples[i] *= FadeGain((samples.Length - fadeOut - i) * inverseFadeOut);
+
+        const int blockLength = 480;
+        var levels = new float[samples.Length / blockLength];
+        float peakLevel = -1e9f;
+        for (int b = 0; b < levels.Length; b++)
         {
-            double s = 0; for (int k = 0; k < 480; k++) { double v = output[c * 480 + k]; s += v * v; }
-            dbs[c] = 10.0 * Numeric.Log10(s / 480.0 + 1e-10);
-            if (dbs[c] > top) top = dbs[c];
+            ReadOnlySpan<float> block = samples.Slice(b * blockLength, blockLength);
+            float power = 0;
+            foreach (float sample in block) power += sample * sample;
+            float level = 4.3429448f * FastLog(power * (1.0f / blockLength) + 1e-10f);
+            levels[b] = level;
+            peakLevel = MathF.Max(peakLevel, level);
         }
-        double msum = 0; int mcnt = 0;
-        for (int c = 0; c < nc; c++) if (dbs[c] > top - 25.0) { msum += dbs[c]; mcnt++; }
-        double mean_db = mcnt != 0 ? (msum / mcnt) : -100.0;
-        double g = Numeric.Pow(10.0, (-18.0 - mean_db) / 20.0);
-        if (g < 0.5) g = 0.5; else if (g > 2.5) g = 2.5;
-        float gf = (float)g, pk = 0.0f;
-        for (int i = 0; i < n_samp; i++) { output[i] *= gf; float av = Numeric.Abs(output[i]); if (av > pk) pk = av; }
-        if (pk > 0.97f) { float sc = 0.97f / pk; for (int i = 0; i < n_samp; i++) output[i] *= sc; }
-        pcm = output;
+
+        float levelSum = 0;
+        int loudBlocks = 0;
+        foreach (float level in levels)
+        {
+            if (level <= peakLevel - 25) continue;
+            levelSum += level;
+            loudBlocks++;
+        }
+        float mean = loudBlocks != 0 ? levelSum / loudBlocks : -100;
+        float volume = Math.Clamp(FastExp((-18 - mean) * 0.1151292546f), 0.5f, 2.5f);
+        float peak = 0;
+        for (int i = 0; i < samples.Length; i++)
+        {
+            samples[i] *= volume;
+            peak = MathF.Max(peak, MathF.Abs(samples[i]));
+        }
+        if (peak > 0.97f)
+        {
+            float limit = 0.97f / peak;
+            for (int i = 0; i < samples.Length; i++) samples[i] = Math.Clamp(samples[i] * limit, -0.99f, 0.99f);
+        }
+    }
+
+    private static float FadeGain(float position)
+    {
+        if (position <= 0) return 0;
+        if (position >= 1) return 1;
+        FastSinCos((float)PI * position, out _, out float cos);
+        return 0.5f - 0.5f * cos;
     }
 
     static float EvaluateMelDct(ReadOnlySpan<float> z, int n_coeff, float hz, float inv_mel_max)
     {
-        float th = (Numeric.LogOnePlus(hz / 700.0f) * inv_mel_max) * (float)PI;
+        float th = (FastLog(1.0f + hz * (1.0f / 700.0f)) * inv_mel_max) * (float)PI;
         // Chebyshev cosine recurrence: Numeric.Cos(k*th) = 2*c1*Numeric.Cos((k-1)*th) - Numeric.Cos((k-2)*th) (ZERO Numeric.Cos() inside loop!)
         float s1, c1; FastSinCos(th, out s1, out c1);
         float c_prev = 1.0f, c_cur = c1;
@@ -397,8 +457,7 @@ internal static partial class Engine
                                 int end0, int end1, ref float[] pcm)
     {
         const int WT_N = 64;
-        const float TWO_PI = (float)(2.0 * PI);
-        float inv_mel_max = (float)(1.0 / Numeric.LogOnePlus(12000.0 / 700.0));
+        float inv_mel_max = 1.0f / FastLog(1.0f + 12000.0f / 700.0f);
         int n_samp = T * HOP;
         float[] output; output = new float[n_samp];
 
@@ -407,13 +466,13 @@ internal static partial class Engine
         float[] n_hz = new float[NB];
         for (int b = 0; b < NB; b++)
         {
-            float m = ((float)(b + 1) / (float)(NB + 1)) * (float)Numeric.LogOnePlus(12000.0 / 700.0);
-            n_hz[b] = 700.0f * Numeric.ExpMinusOne(m);
+            float m = ((float)(b + 1) / (float)(NB + 1)) * FastLog(1.0f + 12000.0f / 700.0f);
+            n_hz[b] = 700.0f * (FastExp(m) - 1.0f);
         }
 
         float[] wt_prev = new float[WT_N]; float[] wt_cur = new float[WT_N];
         wt_prev.AsSpan().Clear();
-        double ph = 0.0;
+        float ph = 0.0f;
         uint lfsr = 0xACE1u;
         // Unconditionally stable Dual RBJ Biquad Bandpass states (Band 1: 0.7-3.8kHz breath, Band 2: 3.8-10.5kHz sibilants)
         float x1_1 = 0, x2_1 = 0, y1_1 = 0, y2_1 = 0;
@@ -421,10 +480,8 @@ internal static partial class Engine
 
         for (int t = 0; t < T; t++)
         {
-            float f_cur = 200.0f * FastExp(logf0[t]);
-            if (f_cur < 50.0f) f_cur = 50.0f; else if (f_cur > 1100.0f) f_cur = 1100.0f;
-            float f_nxt = 200.0f * FastExp(logf0[t + 1 < T ? t + 1 : T - 1]);
-            if (f_nxt < 50.0f) f_nxt = 50.0f; else if (f_nxt > 1100.0f) f_nxt = 1100.0f;
+            float f_cur = PitchHz(logf0[t]);
+            float f_nxt = PitchHz(logf0[t + 1 < T ? t + 1 : T - 1]);
 
             // 1. Build 64-sample single-cycle wavetable directly from harmonic Mel-DCT zh (ZERO FFT!)
             ReadOnlySpan<float> zh = zh_all.Slice(t * ch);
@@ -439,15 +496,15 @@ internal static partial class Engine
                 float amp = FastExp(lm) * norm_h;
                 if (amp < 1e-5f) continue;
                 float gp = 0.0f;
-                float bin_f = fh * ((float)N_FFT_H / (float)SR);
+                float bin_f = fh * (1.0f / SR);
                 for (int i = 0; i < n_phase && i < 8; i++)
                 {
                     float val = phase[i] / (1.0f + (float)(i + 1) * 0.25f);
-                    float sv, cv; FastSinCos(TWO_PI * (float)(i + 1) * bin_f / (float)N_FFT_H, out sv, out cv);
+                    float sv, cv; FastSinCos(TwoPi * (float)(i + 1) * bin_f, out sv, out cv);
                     gp += 2.0f * val * sv;
                 }
                 float p_harm = gp + 0.14f * (float)(m * (m - 1));
-                float w_step = TWO_PI * (float)m / (float)WT_N;
+                float w_step = TwoPi * m * (1.0f / WT_N);
                 float sw, cw, s0, c0;
                 FastSinCos(w_step, out sw, out cw);
                 FastSinCos(p_harm, out s0, out c0);
@@ -474,12 +531,12 @@ internal static partial class Engine
             }
             float fc1 = f1_sum / p1_sum; if (fc1 < 700.0f) fc1 = 700.0f; else if (fc1 > 3600.0f) fc1 = 3600.0f;
             float fc2 = f2_sum / p2_sum; if (fc2 < 4000.0f) fc2 = 4000.0f; else if (fc2 > 10000.0f) fc2 = 10000.0f;
-            float g1 = Numeric.Sqrt(p1_sum / 6.0f) * 1.45f;
-            float g2 = Numeric.Sqrt(p2_sum / 6.0f) * 1.45f;
+            float g1 = Numeric.Sqrt(p1_sum * (1.0f / 6.0f)) * 1.45f;
+            float g2 = Numeric.Sqrt(p2_sum * (1.0f / 6.0f)) * 1.45f;
 
             static void mk_bp(float fc, float Q, out float b0, out float a1, out float a2)
             {
-                float sw, cw; FastSinCos(TWO_PI * fc / (float)SR, out sw, out cw);
+                float sw, cw; FastSinCos(TwoPi * fc * (1.0f / SR), out sw, out cw);
                 float al = sw / (2.0f * Q);
                 float inv = 1.0f / (1.0f + al);
                 b0 = al * inv;
@@ -491,12 +548,12 @@ internal static partial class Engine
             mk_bp(fc2, 1.15f, out b0_2, out a1_2, out a2_2);
 
             // 3. Render 256 samples: interpolated wavetable + Dual-Biquad LFSR noise!
-            float df = (f_nxt - f_cur) / (float)HOP;
+            float df = (f_nxt - f_cur) * (1.0f / HOP);
             float f = f_cur;
             for (int j = 0; j < HOP; j++)
             {
-                ph += (double)f / (double)SR;
-                ph -= Numeric.Floor(ph);
+                ph += f * (1.0f / SR);
+                if (ph >= 1.0f) ph -= 1.0f;
                 float pos = (float)ph * (float)WT_N;
                 int i0 = (int)pos & (WT_N - 1);
                 int i1 = (i0 + 1) & (WT_N - 1);
@@ -523,7 +580,8 @@ internal static partial class Engine
             }
             wt_cur.AsSpan().CopyTo(wt_prev);
         }
-        ApplyFadesAndLevel(output, end0, end1, ref pcm);
+        ApplyFadesAndLevel(output, end0, end1);
+        pcm = output;
     }
 
     // ---------------- Tier 1 (APU Direct): 32-sample x 4-bit Wave RAM + 15-bit LFSR Noise (Game Boy / Retro APU!) ----------------
@@ -532,8 +590,7 @@ internal static partial class Engine
                                 int end0, int end1, ref float[] pcm)
     {
         const int WT_N = 32;
-        const float TWO_PI = (float)(2.0 * PI);
-        float inv_mel_max = (float)(1.0 / Numeric.LogOnePlus(12000.0 / 700.0));
+        float inv_mel_max = 1.0f / FastLog(1.0f + 12000.0f / 700.0f);
         int n_samp = T * HOP;
         float[] output; output = new float[n_samp];
 
@@ -550,8 +607,7 @@ internal static partial class Engine
 
         for (int t = 0; t < T; t++)
         {
-            float f_cur = 200.0f * FastExp(logf0[t]);
-            if (f_cur < 50.0f) f_cur = 50.0f; else if (f_cur > 1100.0f) f_cur = 1100.0f;
+            float f_cur = PitchHz(logf0[t]);
             ReadOnlySpan<float> zh = zh_all.Slice(t * ch);
             float h_nyq = 0.45f * (float)SR / f_cur; if (h_nyq < 1.0f) h_nyq = 1.0f;
             // Band-limit strictly below 32-sample Nyquist (< 12 harmonics & < 3.6 kHz) to prevent foldover distortion!
@@ -563,14 +619,14 @@ internal static partial class Engine
                 float fh = f_cur * (float)m;
                 float amp = FastExp(EvaluateMelDct(zh, ch, fh, inv_mel_max)) * norm_h;
                 float gp = 0.0f;
-                float bin_f = fh * ((float)N_FFT_H / (float)SR);
+                float bin_f = fh * (1.0f / SR);
                 for (int i = 0; i < n_phase && i < 6; i++)
                 {
                     float val = phase[i] / (1.0f + (float)(i + 1) * 0.25f);
-                    float sv, cv; FastSinCos(TWO_PI * (float)(i + 1) * bin_f / (float)N_FFT_H, out sv, out cv);
+                    float sv, cv; FastSinCos(TwoPi * (float)(i + 1) * bin_f, out sv, out cv);
                     gp += 2.0f * val * sv;
                 }
-                float w_step = TWO_PI * (float)m / (float)WT_N;
+                float w_step = TwoPi * m * (1.0f / WT_N);
                 float sw, cw, s0, c0;
                 FastSinCos(w_step, out sw, out cw);
                 FastSinCos(gp + 0.16f * (float)(m * (m - 1)), out s0, out c0);
@@ -589,9 +645,10 @@ internal static partial class Engine
             if (pk > max_v_amp) max_v_amp = pk;
             // Quantize to authentic 4-bit unsigned Wave RAM (0..15) with soft peak headroom
             Span<byte> wr = wave_ram.AsSpan(t * WT_N);
+            float quantizationScale = 7.0f / pk;
             for (int i = 0; i < WT_N; i++)
             {
-                int q = (int)Numeric.RoundToInteger((wt[i] / pk) * 7.0f + 7.5f);
+                int q = (int)(wt[i] * quantizationScale + 8.0f);
                 if (q < 0) q = 0; else if (q > 15) q = 15;
                 wr[i] = (byte)q;
             }
@@ -605,14 +662,14 @@ internal static partial class Engine
                 p_tot += pw;
                 if (pw > best_p) { best_p = pw; best_hz = N_HZ[b]; }
             }
-            float na = Numeric.Sqrt(p_tot / 8.0f) * 0.28f;
+            float na = Numeric.Sqrt(p_tot * 0.125f) * 0.28f;
             frame_n_amp[t] = na;
             frame_n_clk[t] = best_hz * 2.0f;
             if (na > max_n_amp) max_n_amp = na;
         }
 
         // Second pass: Hardware-accurate 2-channel APU synthesis + authentic DAC RC output filter
-        double ph = 0.0, n_acc = 0.0;
+        float ph = 0.0f, n_acc = 0.0f;
         ushort lfsr15 = 0x7FFF;
         float lfsr_out = 1.0f, prev_lfsr = 1.0f, hp_n = 0.0f;
         float gv_cur = 0.0f, gn_cur = 0.0f, dac_lp = 0.0f;
@@ -621,24 +678,22 @@ internal static partial class Engine
         {
             float norm = amp / (max_amp > 1e-6f ? max_amp : 1e-6f);
             if (norm <= 0.0f) return 0.0f;
-            int q = (int)Numeric.RoundToInteger(Numeric.Sqrt(norm > 1.0f ? 1.0f : norm) * 15.0f);
+            int q = (int)(MathF.Sqrt(MathF.Min(norm, 1.0f)) * 15.0f + 0.5f);
             if (q < 0) q = 0; else if (q > 15) q = 15;
-            float r = (float)q / 15.0f;
+            float r = q * (1.0f / 15.0f);
             return (r * r) * max_amp;
         }
 
         for (int t = 0; t < T; t++)
         {
-            float f_cur = 200.0f * FastExp(logf0[t]);
-            if (f_cur < 50.0f) f_cur = 50.0f; else if (f_cur > 1100.0f) f_cur = 1100.0f;
-            float f_nxt = 200.0f * FastExp(logf0[t + 1 < T ? t + 1 : T - 1]);
-            if (f_nxt < 50.0f) f_nxt = 50.0f; else if (f_nxt > 1100.0f) f_nxt = 1100.0f;
-            float df = (f_nxt - f_cur) / (float)HOP;
+            float f_cur = PitchHz(logf0[t]);
+            float f_nxt = PitchHz(logf0[t + 1 < T ? t + 1 : T - 1]);
+            float df = (f_nxt - f_cur) * (1.0f / HOP);
             float f = f_cur;
 
             float gv_tgt = quant_vol4(frame_v_amp[t], max_v_amp);
             float gn_tgt = quant_vol4(frame_n_amp[t], max_n_amp);
-            double n_step = (double)frame_n_clk[t] / (double)SR;
+            float n_step = frame_n_clk[t] * (1.0f / SR);
             ReadOnlySpan<byte> wr = wave_ram.AsSpan(t * WT_N);
             ReadOnlySpan<byte> wr_prev = t > 0 ? wave_ram.AsSpan((t - 1) * WT_N) : wr;
 
@@ -649,9 +704,9 @@ internal static partial class Engine
                 gn_cur += 0.04f * (gn_tgt - gn_cur);
 
                 // CH3: 32-sample x 4-bit Wave RAM with 16-sample crossfade at frame edge
-                ph += (double)f / (double)SR;
-                ph -= Numeric.Floor(ph);
-                int idx = ((int)(ph * (double)WT_N)) & (WT_N - 1);
+                ph += f * (1.0f / SR);
+                if (ph >= 1.0f) ph -= 1.0f;
+                int idx = ((int)(ph * WT_N)) & (WT_N - 1);
                 float w_now = ((float)wr[idx] - 7.5f) * (1.0f / 7.5f);
                 if (j < 16)
                 {
@@ -663,9 +718,9 @@ internal static partial class Engine
 
                 // CH4: 15-bit hardware LFSR + 1-pole coupling HPF (removes muddy DC/low-freq buzz)
                 n_acc += n_step;
-                while (n_acc >= 1.0)
+                while (n_acc >= 1.0f)
                 {
-                    n_acc -= 1.0;
+                    n_acc -= 1.0f;
                     ushort x = (ushort)((lfsr15 ^ (lfsr15 >> 1)) & 1u);
                     lfsr15 = (ushort)((lfsr15 >> 1) | (x << 14));
                     lfsr_out = (lfsr15 & 1u) != 0 ? -1.0f : 1.0f;
@@ -680,12 +735,15 @@ internal static partial class Engine
                 f += df;
             }
         }
-        ApplyFadesAndLevel(output, end0, end1, ref pcm);
+        ApplyFadesAndLevel(output, end0, end1);
+        pcm = output;
     }
     private static readonly RealFFTPlan HarmonicPlan = CreatePlan(N_FFT_H);
     private static readonly RealFFTPlan NoisePlan = CreatePlan(N_FFT_N);
     private static readonly float[] HarmonicWindow = CreateWindow(N_FFT_H);
     private static readonly float[] NoiseWindow = CreateWindow(N_FFT_N);
+    private static readonly float[] HarmonicOutputWindow = ScaleOutputWindow(HarmonicWindow);
+    private static readonly float[] NoiseOutputWindow = ScaleOutputWindow(NoiseWindow);
 
     private static RealFFTPlan CreatePlan(int size)
     {
@@ -698,7 +756,19 @@ internal static partial class Engine
     {
         var window = new float[size];
         for (int i = 0; i < size; i++)
-            window[i] = (float)(0.5 - 0.5 * Math.Cos(2.0 * PI * i / size));
+        {
+            FastSinCos(TwoPi * i * (1.0f / size), out _, out float cos);
+            window[i] = 0.5f - 0.5f * cos;
+        }
         return window;
+    }
+
+    private static float[] ScaleOutputWindow(float[] window)
+    {
+        // At 75% overlap, the squared Hann windows sum to 1.5.
+        var scaled = new float[window.Length];
+        for (int i = 0; i < window.Length; i++)
+            scaled[i] = window[i] * (2.0f / 3.0f);
+        return scaled;
     }
 }

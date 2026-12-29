@@ -24,6 +24,9 @@ dotnet run --project src/AwaTts.Cli -c Release -- --g2p models/awa-g2p-5kb.ag2u 
 # 500 B の極小音声モデルでかな入力を合成
 dotnet run --project src/AwaTts.Cli -c Release -- models/awa-voice-500b.a5hf "きょうもいいてんきですね。" out-500b.wav
 
+# 252 B の実験モデルでかな入力を合成
+dotnet run --project src/AwaTts.Cli -c Release -- models/awa-voice-252b.a26 "きょうもいいてんきですね。" out-252b.wav
+
 # 読みとアクセント記号だけを表示
 dotnet run --project src/AwaTts.Cli -c Release -- --reading models/awa-g2p-5kb.ag2u "音声合成を試します。"
 ```
@@ -56,12 +59,13 @@ tts.WriteWave("今日もいい天気ですね。", wav);
 
 `v1.2.3` や `v1.2.3-preview.1` 形式のタグを push すると、タグのバージョンでビルドし、全環境の確認後にモデル同梱の CLI ZIP を [GitHub Releases](https://github.com/gitkatze/awa-tts.net/releases) に添付します。ZIP からは PDB を除外しています。プレリリース識別子を含むタグは GitHub でもプレリリースになります。
 
-本家にはリリース番号や Git タグがないため、タグなしの .NET ビルドには移植元のコミットを含む `0.0.0-upstream.cb7086c` を使います。
+タグなしの .NET ビルドでは、移植元のリビジョンを含むバージョンを使います。
 
 ## 同梱モデル
 
 | ファイル | サイズ |
 | --- | ---: |
+| `awa-voice-252b.a26` | 252 B |
 | `awa-voice-500b.a5hf` | 500 B |
 | `awa-voice-754b.a5v2` | 754 B |
 | `awa-voice-2kb.k2fn` | 2,016 B |
@@ -69,7 +73,7 @@ tts.WriteWave("今日もいい天気ですね。", wav);
 | `awa-g2p-5kb.ag2u` | 5,619 B |
 | `awa-g2p.ag2u` | 6,377 B |
 
-同梱モデルは移植元と同一です。表はモデルファイル単体のサイズで、実行には .NET 10 ランタイムが必要です。音声ローダーは `A5HF`、`A5V2`、`K2FN`、`K2V2` に対応しています。
+同梱モデルは移植元と同一です。表はモデルファイル単体のサイズで、実行には .NET 10 ランタイムが必要です。音声ローダーは `A26`、`A5HF`、`A5V2`、`K2FN`、`K2V2` に対応しています。
 
 ## 謝辞とライセンス
 
@@ -77,4 +81,4 @@ tts.WriteWave("今日もいい天気ですね。", wav);
 
 awa-tts は kome-tts と chibi-tts に着想を得たプロジェクトです。kome-tts の satoru-net さん、chibi-tts の Sakasegawa さん、Muhammed Nazeem さん、そして両プロジェクトのコントリビューターの皆さんにも感謝します。[kome-tts](https://github.com/satoru-net/kome-tts) · [chibi-tts](https://github.com/simulacra-inc/chibi-tts) · [awa-tts の README](https://github.com/sizumita/awa-tts#クレジットライセンス)
 
-このプロジェクトは [awa-tts のコミット cb7086c](https://github.com/sizumita/awa-tts/tree/cb7086c5cc52079a0382aaed4d91ced353202828) をもとに、音声合成と単体で動作する AG2U 読み変換を C# に移植したものです。コードと同梱モデルは [Apache-2.0](LICENSE) で配布します。元の著作権表示は [NOTICE](NOTICE) に記載しています。
+このプロジェクトは awa-tts の音声合成と、単体で動作する AG2U 読み変換を C# に移植したものです。コードと同梱モデルは [Apache-2.0](LICENSE) で配布します。移植元と著作権表示は [NOTICE](NOTICE) に記載しています。

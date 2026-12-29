@@ -9,11 +9,12 @@ internal static partial class Engine
     private readonly record struct TDesc(float[] dst, int d0, int d1, int d2, int dim);
     private readonly record struct GroupTensor(float[] dst, int d0, int d1, int d2, int grp, int dim);
 
-    internal sealed class Model
+    internal sealed partial class Model
     {
         internal ArchCfg c;
         internal bool has_prior = false;
         internal bool has_coart_prior = false;
+        internal bool has_spring_prior;
         internal float[] durb = new float[2];
         internal float f0_bias;
         internal float[] f0_tau = new float[2];
@@ -49,11 +50,21 @@ internal static partial class Engine
 
         public bool Load(ReadOnlySpan<byte> data)
         {
+            if (!LoadWeights(data)) return false;
+            PrepareInference();
+            return true;
+        }
+
+        private bool LoadWeights(ReadOnlySpan<byte> data)
+        {
             int sz = data.Length;
             if (sz < 32) return false;
             has_prior = false; has_coart_prior = false;
+            has_spring_prior = false;
             alpha_prior[0] = alpha_prior[1] = 0.0f;
             alpha_pros[0] = alpha_pros[1] = 0.0f;
+
+            if (data[..3].SequenceEqual("A26"u8)) return LoadA26(data);
 
             bool is_fn = data[..4].SequenceEqual("K2FN"u8);
             bool is_v2 = data[..4].SequenceEqual("K2V2"u8);
@@ -286,8 +297,19 @@ internal static partial class Engine
                     for (int d = 0; d < D; d++)
                         w2[j * D + d] = ffn_s[j] * w1[d * H + j];
             }
-            // 3. Fold 0-byte Chebyshev L_emb (12x3) & film_w (3x2D) into gb_u (24x6) & gb_v (6xD)
-            gb_u = new float[nl * 2 * 6]; gb_u.AsSpan().Clear();
+            FoldChebyshevFilm(nl, D, film_w);
+            FoldDurationPrior();
+            FoldMelMean(mcep_ac, mcep_dc);
+            BuildMelSpectralPrior(ref prior_sh64, ref prior_sn32);
+            BuildSpectralPrior(c.ch, c.cn, ref prior_h, ref prior_n);
+            has_coart_prior = true;
+            return true;
+        }
+
+        private void FoldChebyshevFilm(int nl, int D, ReadOnlySpan<float> film_w)
+        {
+            // Fold 0-byte Chebyshev L_emb (12x3) & film_w (3x2D) into gb_u (24x6) & gb_v (6xD)
+            gb_u = new float[nl * 2 * 6];
             gb_v = new float[6 * D];
             for (int l = 0; l < nl; l++)
             {
@@ -302,7 +324,11 @@ internal static partial class Engine
                     gb_v[r * D + d] = film_w[r * (2 * D) + d];
                     gb_v[(3 + r) * D + d] = film_w[r * (2 * D) + D + d];
                 }
-            // 4. Fold 0-byte duration prior & pre-pause hold into base_dur & dur_lin
+        }
+
+        private void FoldDurationPrior()
+        {
+            // Fold 0-byte duration prior & pre-pause hold into base_dur & dur_lin
             for (int i = 0; i < N_BASE; i++) base_dur[i] = -0.60f;
             base_dur[0] = base_dur[1] = 1.05f;
             base_dur[2] = -0.20f;
@@ -314,7 +340,11 @@ internal static partial class Engine
             base_dur[33] = -0.20f; base_dur[34] = 0.0f; base_dur[35] = 0.0f;
             dur_lin.AsSpan().Clear();
             dur_lin[12 * 2 + 0] = alpha_pros[1];
-            // 5. Fold mcep_ac * scale_mu + mcep_dc into mcep_mean
+        }
+
+        private void FoldMelMean(ReadOnlySpan<float> mcep_ac, ReadOnlySpan<float> mcep_dc)
+        {
+            // Fold mcep_ac * scale_mu + mcep_dc into mcep_mean
             for (int k = 0; k < c.ch; k++)
             {
                 float sc = (k == 0) ? 3.0f : (1.5f / (1.0f + 0.25f * (float)k));
@@ -325,10 +355,6 @@ internal static partial class Engine
                 float sc = (k == 0) ? 2.5f : (1.2f / (1.0f + 0.28f * (float)k));
                 mcep_mean[c.ch + k] = mcep_ac[c.ch + k] * sc + (k == 0 ? mcep_dc[1] : 0.0f);
             }
-            BuildMelSpectralPrior(ref prior_sh64, ref prior_sn32);
-            BuildSpectralPrior(c.ch, c.cn, ref prior_h, ref prior_n);
-            has_coart_prior = true;
-            return true;
         }
 
         private bool LoadCompact(ReadOnlySpan<byte> data, int aid)
@@ -494,7 +520,8 @@ internal static partial class Engine
         for (int i = 0; i < N_SYM; i++) cdf[i + 1] = cdf[i] + counts[i];
     }
 
-    static void DecodeWeights(ReadOnlySpan<byte> buf, int n_syms, ReadOnlySpan<long> cdf, Span<short> output)
+    static void DecodeWeights(ReadOnlySpan<byte> buf, int n_syms, ReadOnlySpan<long> cdf, Span<short> output,
+        ReadOnlySpan<long> nonzeroContext = default)
     {
         const long TOP = 1L << 30, HALF = 1L << 29, QTR = 1L << 28;
         int bi = 0;
@@ -503,17 +530,20 @@ internal static partial class Engine
         long lo = 0, hi = TOP - 1;
         for (int i = 0; i < n_syms; i++)
         {
+            ReadOnlySpan<long> context = !nonzeroContext.IsEmpty && i > 0 && output[i - 1] != 0
+                ? nonzeroContext
+                : cdf;
             long rng = hi - lo + 1;
             long scaled = ((val - lo + 1) * CDF_TOT - 1) / rng;
             int l = 0, r = N_SYM - 1;
             while (l < r)
             {
                 int mid = (l + r + 1) >> 1;
-                if (cdf[mid] <= scaled) l = mid; else r = mid - 1;
+                if (context[mid] <= scaled) l = mid; else r = mid - 1;
             }
             output[i] = (short)(l - QMAX);
-            hi = lo + (rng * cdf[l + 1]) / CDF_TOT - 1;
-            lo = lo + (rng * cdf[l]) / CDF_TOT;
+            hi = lo + (rng * context[l + 1]) / CDF_TOT - 1;
+            lo = lo + (rng * context[l]) / CDF_TOT;
             for (; ; )
             {
                 if (hi < HALF)
