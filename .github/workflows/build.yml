@@ -110,6 +110,41 @@ jobs:
       contents: write
 
     steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Generate release notes
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $upstream = Select-String -LiteralPath NOTICE -Pattern '^Upstream revision: ([0-9a-f]{40})$' -CaseSensitive
+          if (@($upstream).Count -ne 1) { throw 'Expected one upstream commit SHA in NOTICE.' }
+          $revision = $upstream.Matches[0].Groups[1].Value
+
+          $tags = git tag --merged HEAD --sort=-version:refname
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = [version]($tag.Substring(1).Split('-')[0])
+          $previousTag = $tags | Where-Object {
+            $_ -cmatch '^v\d+\.\d+\.\d+$' -and [version]($_.Substring(1)) -lt $version
+          } | Select-Object -First 1
+
+          $range = 'HEAD'
+          if ($previousTag) { $range = "$previousTag..HEAD" }
+          $changes = git log --no-merges --format='- %s (%h)' $range
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not $changes) { $changes = '- No new commits since the previous stable tag.' }
+
+          $notes = @(
+            '<!-- awa-tts-net-release-notes -->'
+            "Upstream awa-tts: [$($revision.Substring(0, 7))](https://github.com/sizumita/awa-tts/commit/$revision)"
+            ''
+            '## Main changes'
+            ''
+          ) + $changes
+          $notes | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'release-notes.md') -Encoding utf8
+
       - uses: actions/download-artifact@v8
         with:
           name: awa-tts-net
@@ -125,18 +160,25 @@ jobs:
           $source = Join-Path $env:RUNNER_TEMP 'awa-tts-net'
           $assetName = 'awa-tts-net.zip'
           $archive = Join-Path $env:RUNNER_TEMP $assetName
+          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          $notes = Get-Content -LiteralPath $notesFile -Raw
           [IO.Compression.ZipFile]::CreateFromDirectory($source, $archive)
 
-          $existing = gh release view $tag --json assets 2>$null
+          $existing = gh release view $tag --json assets,body 2>$null
           if ($LASTEXITCODE -eq 0) {
-            if (($existing | ConvertFrom-Json).assets.name -contains $assetName) {
-              Write-Output "The release already has $assetName."
-              return
+            $release = $existing | ConvertFrom-Json
+            if ($release.assets.name -notcontains $assetName) {
+              gh release upload $tag $archive
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             }
-            gh release upload $tag $archive
+            if ($release.body -notlike '*<!-- awa-tts-net-release-notes -->*') {
+              Add-Content -LiteralPath $notesFile -Value @('', $release.body)
+              gh release edit $tag --notes-file $notesFile
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
           } else {
             $flags = @()
             if ($tag.Contains('-')) { $flags += '--prerelease' }
-            gh release create $tag $archive --verify-tag --title $tag --generate-notes @flags
+            gh release create $tag $archive --verify-tag --title $tag --notes $notes --generate-notes @flags
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
