@@ -79,6 +79,8 @@ tts.WriteWave("今日もいい天気ですね。", wav);
 
 ## 謝辞とライセンス
 
+このリポジトリの C#/.NET 移植版は、移植、上流への追従、テスト、CI・リリース設定、ドキュメントを含め、全体を [OpenAI Codex](https://github.com/codex) が実装・整備しました。
+
 軽量な日本語音声合成エンジンとモデルを開発し、公開してくださった sizumita さんに感謝します。[オリジナルの awa-tts](https://github.com/sizumita/awa-tts)
 
 awa-tts は kome-tts と chibi-tts に着想を得たプロジェクトです。kome-tts の satoru-net さん、chibi-tts の Sakasegawa さん、Muhammed Nazeem さん、そして両プロジェクトのコントリビューターの皆さんにも感謝します。[kome-tts](https://github.com/satoru-net/kome-tts) · [chibi-tts](https://github.com/simulacra-inc/chibi-tts) · [awa-tts の README](https://github.com/sizumita/awa-tts#クレジットライセンス)
