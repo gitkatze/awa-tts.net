@@ -2,7 +2,7 @@ awa-tts.net
 
 Based on awa-tts by sizumita.
 Upstream project: https://github.com/sizumita/awa-tts
-Upstream revision: 16c41d581b0d472820c333c75b09c6c023b137b8
+Upstream revision: 0e07d1480c059ea92fde4006513388e4f0cfbf8d
 Copyright 2026 awa-tts contributors
 
 The acoustic synthesis and standalone AG2U reading conversion engines

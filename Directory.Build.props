@@ -1,7 +1,7 @@
 <Project>
   <PropertyGroup>
     <!-- Upstream awa-tts has no release tags. Identify the port by its source revision. -->
-    <Version Condition="'$(Version)' == ''">0.0.0-upstream.16c41d5</Version>
+    <Version Condition="'$(Version)' == ''">0.0.0-upstream.0e07d14</Version>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)' == 'Release'">
     <DebugType>none</DebugType>

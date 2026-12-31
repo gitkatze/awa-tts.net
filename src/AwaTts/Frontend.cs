@@ -12,7 +12,8 @@ internal static partial class Engine
     const int N_PROS = 16;
     const int QMAX = 15;
     const int N_SYM = 31;
-    const int CDF_TOT = 16384;
+    const int CDF_BITS = 14;
+    const int CDF_TOT = 1 << CDF_BITS;
     const float LOG_STEP_B = 0.038f;
     const int SR = 24000;
     const int HOP = 256;

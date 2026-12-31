@@ -534,16 +534,16 @@ internal static partial class Engine
                 ? nonzeroContext
                 : cdf;
             long rng = hi - lo + 1;
-            long scaled = ((val - lo + 1) * CDF_TOT - 1) / rng;
+            long scaled = (val - lo + 1) * CDF_TOT - 1;
             int l = 0, r = N_SYM - 1;
             while (l < r)
             {
                 int mid = (l + r + 1) >> 1;
-                if (context[mid] <= scaled) l = mid; else r = mid - 1;
+                if (context[mid] * rng <= scaled) l = mid; else r = mid - 1;
             }
             output[i] = (short)(l - QMAX);
-            hi = lo + (rng * context[l + 1]) / CDF_TOT - 1;
-            lo = lo + (rng * context[l]) / CDF_TOT;
+            hi = lo + ((rng * context[l + 1]) >> CDF_BITS) - 1;
+            lo = lo + ((rng * context[l]) >> CDF_BITS);
             for (; ; )
             {
                 if (hi < HALF)

@@ -38,7 +38,7 @@ internal static partial class Engine
     static void FastSinCos(float x, out float s_out, out float c_out)
     {
         float kd = Numeric.Floor(x * 0.63661977f + 0.5f);
-        int q = ((int)(long)kd) & 3;
+        int q = (int)kd & 3;
         float r = (x - kd * 1.57079637f) + kd * 4.371139e-8f;
         float r2 = r * r;
         float sv = r * (1.0f + r2 * (-0.16666667f + r2 * (0.00833333f - r2 * 0.0001984127f)));
@@ -451,12 +451,25 @@ internal static partial class Engine
         return acc < -14.0f ? -14.0f : (acc > 6.0f ? 6.0f : acc);
     }
 
-    // ---------------- Tier 2 (MCU / Zero-FFT): 64-sample 16-bit Wavetable + Dual-SVF LFSR Noise ----------------
+    private static float SquaredDistance(ReadOnlySpan<float> current, ReadOnlySpan<float> reference)
+    {
+        float distance = 0;
+        for (int i = 0; i < current.Length; i++)
+        {
+            float difference = current[i] - reference[i];
+            distance += difference * difference;
+        }
+        return distance;
+    }
+
+    // ---------------- Tier 2 (MCU / Zero-FFT): 64-sample Wavetable + Dual-Biquad LFSR Noise ----------------
     static void RenderMicrocontroller(ReadOnlySpan<float> logf0, ReadOnlySpan<float> zh_all, ReadOnlySpan<float> zn_all,
                                 int T, int ch, int cn, ReadOnlySpan<float> phase, int n_phase,
                                 int end0, int end1, ref float[] pcm)
     {
         const int WT_N = 64;
+        const int MaxPatchFrames = 3;
+        const float PatchDistance = 3.0f;
         float inv_mel_max = 1.0f / FastLog(1.0f + 12000.0f / 700.0f);
         int n_samp = T * HOP;
         float[] output; output = new float[n_samp];
@@ -478,13 +491,27 @@ internal static partial class Engine
         float x1_1 = 0, x2_1 = 0, y1_1 = 0, y2_1 = 0;
         float x1_2 = 0, x2_2 = 0, y1_2 = 0, y2_2 = 0;
 
-        for (int t = 0; t < T; t++)
+        bool IsSteady(ReadOnlySpan<float> harmonic, ReadOnlySpan<float> noise, int frame, int referenceFrame)
         {
-            float f_cur = PitchHz(logf0[t]);
-            float f_nxt = PitchHz(logf0[t + 1 < T ? t + 1 : T - 1]);
+            return SquaredDistance(harmonic.Slice(frame * ch, ch), harmonic.Slice(referenceFrame * ch, ch))
+                + SquaredDistance(noise.Slice(frame * cn, cn), noise.Slice(referenceFrame * cn, cn)) < PatchDistance;
+        }
+
+        for (int patchStart = 0; patchStart < T;)
+        {
+            // Evaluate the final frame and cross-fade from the previous evaluation across the patch.
+            int patchEnd = patchStart;
+            int referenceFrame = patchStart - 1;
+            while (patchStart > 0 && patchEnd + 1 < T && patchEnd + 1 - patchStart < MaxPatchFrames
+                && IsSteady(zh_all, zn_all, patchEnd, referenceFrame)
+                && IsSteady(zh_all, zn_all, patchEnd + 1, referenceFrame))
+            {
+                patchEnd++;
+            }
+            float f_cur = PitchHz(logf0[patchEnd]);
 
             // 1. Build 64-sample single-cycle wavetable directly from harmonic Mel-DCT zh (ZERO FFT!)
-            ReadOnlySpan<float> zh = zh_all.Slice(t * ch);
+            ReadOnlySpan<float> zh = zh_all.Slice(patchEnd * ch, ch);
             float h_nyq = 0.46f * (float)SR / f_cur; if (h_nyq < 1.0f) h_nyq = 1.0f;
             int n_harm = (int)h_nyq; if (n_harm > 28) n_harm = 28;
             float norm_h = Numeric.Sqrt(2.0f / h_nyq);
@@ -517,10 +544,10 @@ internal static partial class Engine
                     cr = ncr;
                 }
             }
-            if (t == 0) wt_cur.AsSpan().CopyTo(wt_prev);
+            if (patchStart == 0) wt_cur.AsSpan().CopyTo(wt_prev);
 
             // 2. Extract 2-band noise energy & centroids -> Unconditionally stable RBJ Biquad Bandpass!
-            ReadOnlySpan<float> zn = zn_all.Slice(t * cn);
+            ReadOnlySpan<float> zn = zn_all.Slice(patchEnd * cn, cn);
             float p1_sum = 1e-12f, f1_sum = 0.0f, p2_sum = 1e-12f, f2_sum = 0.0f;
             for (int b = 0; b < NB; b++)
             {
@@ -547,11 +574,20 @@ internal static partial class Engine
             mk_bp(fc1, 1.25f, out b0_1, out a1_1, out a2_1);
             mk_bp(fc2, 1.15f, out b0_2, out a1_2, out a2_2);
 
-            // 3. Render 256 samples: interpolated wavetable + Dual-Biquad LFSR noise!
-            float df = (f_nxt - f_cur) * (1.0f / HOP);
-            float f = f_cur;
-            for (int j = 0; j < HOP; j++)
+            // 3. Render the patch, maintaining pitch interpolation at each frame boundary.
+            int patchSamples = (patchEnd - patchStart + 1) * HOP;
+            float inversePatchSamples = 1.0f / patchSamples;
+            int patchOffset = patchStart * HOP;
+            float f = 0, df = 0;
+            for (int j = 0; j < patchSamples; j++)
             {
+                if (j % HOP == 0)
+                {
+                    int frame = patchStart + j / HOP;
+                    f = PitchHz(logf0[frame]);
+                    float nextPitch = PitchHz(logf0[Math.Min(frame + 1, T - 1)]);
+                    df = (nextPitch - f) * (1.0f / HOP);
+                }
                 ph += f * (1.0f / SR);
                 if (ph >= 1.0f) ph -= 1.0f;
                 float pos = (float)ph * (float)WT_N;
@@ -560,7 +596,7 @@ internal static partial class Engine
                 float fr = pos - (float)(int)pos;
                 float v_prev = wt_prev[i0] + (wt_prev[i1] - wt_prev[i0]) * fr;
                 float v_cur = wt_cur[i0] + (wt_cur[i1] - wt_cur[i0]) * fr;
-                float alpha = (float)j * (1.0f / (float)HOP);
+                float alpha = j * inversePatchSamples;
                 float voiced = v_prev + (v_cur - v_prev) * alpha;
 
                 // 32-bit Galois LFSR white noise -> [-1, 1] (RMS = 1/Numeric.Sqrt(3) -> scale *1.732 for unit variance!)
@@ -575,10 +611,11 @@ internal static partial class Engine
                 float y0_2 = b0_2 * (wn - x2_2) - a1_2 * y1_2 - a2_2 * y2_2;
                 x2_2 = x1_2; x1_2 = wn; y2_2 = y1_2; y1_2 = y0_2;
 
-                output[t * HOP + j] = voiced + y0_1 * g1 + y0_2 * g2;
+                output[patchOffset + j] = voiced + y0_1 * g1 + y0_2 * g2;
                 f += df;
             }
             wt_cur.AsSpan().CopyTo(wt_prev);
+            patchStart = patchEnd + 1;
         }
         ApplyFadesAndLevel(output, end0, end1);
         pcm = output;
